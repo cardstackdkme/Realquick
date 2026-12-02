@@ -35,7 +35,7 @@ local GUI = {}
 -- content header, so there is exactly one place to edit. Format vMAJOR.MINOR; minor for normal
 -- changes, major for a rework.
 -- ============================================================
-GUI.Version = "v9.79"
+GUI.Version = "v9.80"
 GUI.Elements = {}
 GUI.ContentElements = {}
 GUI.SubTabElements = {}
@@ -14811,6 +14811,287 @@ end)()
         secAuto:Slider("E Tap Interval", epInterval, 1 / 100, 1 / 20, 1 / 2, "s", function(v)
             epInterval = tonumber(v) or epInterval
         end):Tooltip("seconds between E taps while waiting for the next minigame. 0.10 = ten a second")
+
+        -- ---------- Guitar autoplay (instrument rhythm game, v9.80) ----------
+        -- Plays the 4-lane note chart by pressing YOUR lane keys: real OS key presses that go
+        -- through the game's own judge, like Auto Skillcheck. Decompiled 2026-12-02 from
+        -- Client.User.Miscellaneous.ClientInstrumentHandler + Interfaces...Instrument.PerformancePage:
+        --   * PlayerGui.Instrument.Instrument.Performance.Column holds the 4 receptors (each a
+        --     `Target` button with a `Key` label showing your bind) and, flattened beside them,
+        --     every note on screen as `Outline` / `Body` (holds only) / `Head` frames;
+        --   * a Head's centre sits at Y scale (1 - (noteTime - songTime) / 0.85) * 0.88 of the
+        --     Column, so its height says exactly how long until it reaches the hit line (0.88);
+        --   * a hold's Body ends at its Head and is as tall as the hold is long;
+        --   * judge: |offset| <= 0.05 Perfect, 0.10 Good, 0.15 Bad; a hold's release is Perfect
+        --     from 0.15 s early, and it completes on its own at its end;
+        --   * notes mount 0.85 s before the line, so every note is seen well in advance.
+        -- Every hit posts {note, offset, part}: the server sees the timing a player would send.
+        -- Visible reads nil through Matcha, so a judged note is told apart by its position (past
+        -- the line) and by remembering which ones were pressed.
+        do
+            local secGtr = tab:Section("Guitar", "Left", "Plays the instrument notes for you")
+            local GT = { state = "off", acc = 100, offset = 0, notes = 0, presses = 0 }
+            pcall(function() rawset(_G, "RQGT", GT) end)
+            local gtGen = 0
+            -- What the Key label shows -> Windows virtual-key code. The label is
+            -- string.upper(GetStringForKeyCode(key)), or the KeyCode's Name when that is empty
+            -- (so letters read "A", the numpad reads "KeypadFive").
+            local GT_VK = {
+                SPACE = 0x20, RETURN = 0x0D, ENTER = 0x0D, TAB = 0x09,
+                LEFT = 0x25, UP = 0x26, RIGHT = 0x27, DOWN = 0x28,
+                LEFTSHIFT = 0xA0, RIGHTSHIFT = 0xA1, LEFTCONTROL = 0xA2, RIGHTCONTROL = 0xA3,
+                LEFTALT = 0xA4, RIGHTALT = 0xA5,
+                [";"] = 0xBA, SEMICOLON = 0xBA, ["="] = 0xBB, EQUALS = 0xBB, [","] = 0xBC, COMMA = 0xBC,
+                ["-"] = 0xBD, MINUS = 0xBD, ["."] = 0xBE, PERIOD = 0xBE, ["/"] = 0xBF, SLASH = 0xBF,
+                ["`"] = 0xC0, BACKQUOTE = 0xC0, ["["] = 0xDB, LEFTBRACKET = 0xDB, ["\\"] = 0xDC,
+                BACKSLASH = 0xDC, ["]"] = 0xDD, RIGHTBRACKET = 0xDD, ["'"] = 0xDE, QUOTE = 0xDE,
+                KEYPADPLUS = 0x6B, KEYPADMINUS = 0x6D, KEYPADMULTIPLY = 0x6A, KEYPADDIVIDE = 0x6F,
+                KEYPADPERIOD = 0x6E,
+            }
+            for i, w in ipairs({ "ZERO", "ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT", "NINE" }) do
+                GT_VK[w] = 0x2F + i
+                GT_VK["KEYPAD" .. w] = 0x5F + i
+            end
+            for i = 1, 12 do GT_VK["F" .. i] = 0x6F + i end
+            local function gtVK(text)
+                local t = string.upper(tostring(text or "")):gsub("%s", "")
+                if #t == 1 then
+                    local b = string.byte(t)
+                    if (b >= 65 and b <= 90) or (b >= 48 and b <= 57) then return b end
+                end
+                return GT_VK[t]
+            end
+
+            secGtr:Toggle("Auto Guitar", false, function(on)
+                gtGen = gtGen + 1
+                if not on then GT.state = "off"; return end
+                local myGen = gtGen
+                GT.state = "starting"
+                task.spawn(function()
+                    local HIT, SCROLL = 0.88, 0.85
+                    local K = SCROLL / HIT        -- seconds per one full Column height of travel
+                    local SCAN = 1 / 10           -- child list + new notes
+                    local NEAR = 0.3              -- re-read a note every frame once it is this close
+                    local TAP = 3 / 100
+                    local TAIL_EARLY = 4 / 100    -- let go of a hold this early (Perfect up to 0.15)
+                    local clk = os.clock
+                    local plrs = game:GetService("Players")
+                    local col, colAt = nil, -99
+                    local cx, cy, cw, ch = 0, 0, 1, 1
+                    local keys, keysAt = {}, -99
+                    local seen, nameOf, down = {}, {}, {}
+                    local lastScan, active = -99, false
+                    -- A press is seen by the game on its NEXT frame, and this loop only checks
+                    -- once a frame, so pressing on time lands ~1.5 frames late on average. Lead by
+                    -- that much, measured from the loop's own frame time (offline test: 25 ms late
+                    -- without it, centred with it).
+                    local dtE, lastNow = 1 / 60, nil
+
+                    local function aof(inst)
+                        local ok, a = pcall(function() return inst.Address end)
+                        if ok and a ~= nil then return tostring(a) end
+                        return nil
+                    end
+                    local function laneOf(x)
+                        local l = math.floor((x - cx) / cw * 4) + 1
+                        if l < 1 then l = 1 elseif l > 4 then l = 4 end
+                        return l
+                    end
+                    -- centre of a frame as Column fractions (x, y) plus its height fraction
+                    local function rect(inst)
+                        local p, s
+                        if not pcall(function() p, s = inst.AbsolutePosition, inst.AbsoluteSize end) or not (p and s) then
+                            return nil
+                        end
+                        return p.X + s.X / 2, (p.Y + s.Y / 2 - cy) / ch, s.Y / ch, (p.Y + s.Y - cy) / ch
+                    end
+                    local function focused()
+                        local ok, r = pcall(isrbxactive)
+                        if ok then return r end
+                        return true
+                    end
+                    -- the menu draws INSIDE Roblox and polls keys while open (see Press E after minigame)
+                    local geoRef, geoAt = nil, 0
+                    local function menuBusy(now)
+                        local g = _G.RQGeo
+                        if g ~= geoRef then geoRef, geoAt = g, now end
+                        return type(g) == "table" and g.open == true and (now - geoAt) <= 0.25
+                    end
+                    -- One roll per note. Perfect lands inside +/-12 ms of the line (window 50 ms);
+                    -- the rest are a mix of Good, Bad and the odd miss (nil = leave it). Each aims
+                    -- at the middle of its own window so a frame of error can't change the result.
+                    local function plan()
+                        if math.random() * 100 < (GT.acc or 100) then
+                            return (math.random() * 2 - 1) * 0.012
+                        end
+                        local r = math.random()
+                        local sign = math.random() < 0.5 and -1 or 1
+                        if r < 0.55 then return sign * (0.068 + math.random() * 0.016) end
+                        if r < 0.8 then return sign * (0.118 + math.random() * 0.014) end
+                        return nil
+                    end
+                    local function releaseAll()
+                        for lane, d in pairs(down) do pcall(keyrelease, d.vk); down[lane] = nil end
+                    end
+                    -- measure one note: when it hits the line, how long it is held, what to do
+                    local function measure(rec, now, bodies)
+                        local x, y = rect(rec.inst)
+                        if not x then return end
+                        if y >= HIT - 0.01 then
+                            if rec.n == 0 then rec.done = true end   -- already at/past the line: judged
+                            return
+                        end
+                        rec.lane = laneOf(x)
+                        rec.n, rec.sum = rec.n + 1, rec.sum + now + (HIT - y) * K
+                        rec.T = rec.sum / rec.n
+                        if rec.len == nil and bodies then
+                            for _, b in ipairs(bodies[rec.lane] or {}) do
+                                if math.abs(b.bottom - y) < 0.015 then rec.len = b.h * K; break end
+                            end
+                            if rec.len == nil and rec.n >= 2 then rec.len = 0 end
+                        end
+                        if not rec.planned then
+                            rec.planned, rec.off = true, plan()
+                            GT.notes = GT.notes + 1
+                        end
+                    end
+
+                    while gtGen == myGen and GUI.Running do
+                        local now = clk()
+                        if active and lastNow then
+                            local d = now - lastNow
+                            if d > 0 and d < 0.1 then dtE = dtE * 0.9 + d * 0.1 end
+                        end
+                        lastNow = now
+                        if not col or now - colAt > 2 then
+                            colAt = now
+                            col = nil
+                            pcall(function()
+                                local pg = plrs.LocalPlayer:FindFirstChild("PlayerGui")
+                                local ins = pg and pg:FindFirstChild("Instrument")
+                                ins = ins and ins:FindFirstChild("Instrument")
+                                local perf = ins and ins:FindFirstChild("Performance")
+                                col = perf and perf:FindFirstChild("Column")
+                            end)
+                        end
+                        if not col then
+                            GT.state = "no guitar screen"
+                            releaseAll()
+                            task.wait(1 / 4)
+                        else
+                            if now - lastScan >= (active and SCAN or 1 / 4) then
+                                lastScan = now
+                                pcall(function()
+                                    local p, s = col.AbsolutePosition, col.AbsoluteSize
+                                    cx, cy, cw, ch = p.X, p.Y, math.max(s.X, 1), math.max(s.Y, 1)
+                                end)
+                                local kids = {}
+                                pcall(function() kids = col:GetChildren() end)
+                                local live, heads, bodies, targets = {}, {}, {}, {}
+                                for _, c in ipairs(kids) do
+                                    local a = aof(c)
+                                    if a then
+                                        live[a] = true
+                                        local nm = nameOf[a]
+                                        if nm == nil then
+                                            nm = ""
+                                            pcall(function() nm = c.Name end)
+                                            nameOf[a] = nm
+                                        end
+                                        if nm == "Head" then
+                                            heads[#heads + 1] = { inst = c, a = a }
+                                        elseif nm == "Body" then
+                                            local x, _, h, bottom = rect(c)
+                                            if x then
+                                                local l = laneOf(x)
+                                                bodies[l] = bodies[l] or {}
+                                                table.insert(bodies[l], { bottom = bottom, h = h })
+                                            end
+                                        elseif nm == "Target" then
+                                            targets[#targets + 1] = c
+                                        end
+                                    end
+                                end
+                                for a in pairs(nameOf) do if not live[a] then nameOf[a] = nil end end
+                                for a in pairs(seen) do if not live[a] then seen[a] = nil end end
+                                -- your lane binds, off the receptors' Key labels (re-read every 2 s)
+                                if now - keysAt > 2 and #targets > 0 then
+                                    keysAt = now
+                                    for _, t in ipairs(targets) do
+                                        local x = rect(t)
+                                        local txt
+                                        pcall(function() local k = t:FindFirstChild("Key"); txt = k and k.Text end)
+                                        local vk = gtVK(txt)
+                                        if x and vk then keys[laneOf(x)] = vk end
+                                    end
+                                end
+                                active = #heads > 0
+                                for _, h in ipairs(heads) do
+                                    local rec = seen[h.a]
+                                    if not rec then
+                                        rec = { inst = h.inst, n = 0, sum = 0 }
+                                        seen[h.a] = rec
+                                    end
+                                    if not rec.done then measure(rec, now, bodies) end
+                                end
+                            end
+
+                            local act = focused() and not menuBusy(now) and not GUI.PLSearchFocused
+                            if not active then
+                                GT.state = "waiting for notes"
+                            elseif not (keys[1] and keys[2] and keys[3] and keys[4]) then
+                                GT.state = "lane keys not readable"
+                            elseif not act then
+                                GT.state = focused() and "paused - menu open" or "paused - Roblox not focused"
+                            else
+                                GT.state = "playing"
+                            end
+                            for _, rec in pairs(seen) do
+                                if not rec.done and rec.T then
+                                    if rec.T - now < NEAR and rec.T - now > 0.02 then measure(rec, now) end
+                                    if rec.off == nil then
+                                        if now > rec.T + 0.2 then rec.done = true end   -- a planned miss
+                                    else
+                                        local at = rec.T + rec.off + (GT.offset or 0) / 1000 - dtE * 1.5
+                                        local vk = keys[rec.lane]
+                                        if now >= at then
+                                            if act and vk then
+                                                -- still holding an earlier note in this lane: let go first
+                                                local d = down[rec.lane]
+                                                if d then pcall(keyrelease, d.vk); down[rec.lane] = nil end
+                                                pcall(keypress, vk)
+                                                GT.presses = GT.presses + 1
+                                                local rel = now + TAP
+                                                if rec.len and rec.len > 0 then
+                                                    rel = math.max(now + 0.05, rec.T + rec.len - TAIL_EARLY)
+                                                end
+                                                down[rec.lane] = { vk = vk, at = rel }
+                                                rec.done = true
+                                            elseif now > rec.T + 0.15 then
+                                                rec.done = true   -- couldn't press in time: let it go
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                            for lane, d in pairs(down) do
+                                if now >= d.at then pcall(keyrelease, d.vk); down[lane] = nil end
+                            end
+                            if active or next(down) then task.wait() else task.wait(1 / 10) end
+                        end
+                    end
+                    releaseAll()
+                    if gtGen == myGen then GT.state = "off" end
+                end)
+            end):Tooltip("Plays the guitar for you with your own lane keys, from the moment the notes start. Roblox must be the focused window; it pauses while this menu is open.")
+            secGtr:Slider("Accuracy", GT.acc, 1, 1, 100, "%", function(v)
+                GT.acc = math.max(1, math.min(100, tonumber(v) or GT.acc))
+            end):Tooltip("chance each note is a Perfect. The rest become a mix of Good, Bad and the odd miss, so 100% plays the whole song perfectly")
+            secGtr:Slider("Timing", GT.offset, 5, -60, 60, "ms", function(v)
+                GT.offset = tonumber(v) or GT.offset
+            end):Tooltip("moves every press earlier (-) or later (+). Leave it at 0 unless your hits keep reading early or late")
+        end
+        -- ---------- end Guitar autoplay ----------
 
         local secPanels = tab:Section("Panels", "Right", "Floating windows")
         secPanels:Toggle("Counters", GUI.CounterVisible, function(v)
