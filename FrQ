@@ -35,7 +35,7 @@ local GUI = {}
 -- content header, so there is exactly one place to edit. Format vMAJOR.MINOR; minor for normal
 -- changes, major for a rework.
 -- ============================================================
-GUI.Version = "v9.81"
+GUI.Version = "v9.82"
 GUI.Elements = {}
 GUI.ContentElements = {}
 GUI.SubTabElements = {}
@@ -12319,6 +12319,13 @@ end)()
             -- activation: signals.addVelocityGain:Fire(cfg.VELOCITY_GAIN_ADDITION). Live getgc: ONE
             -- numeric entry (25); the other two same-name entries are strings, excluded by type.
             VELOCITY_GAIN_ADDITION              = { lo = 0, hi = 1000,   fb = 25  },
+            -- Mid-air caps (added by the game 2026-12-05). Canisters: `grounded or airUses <
+            -- AIRSHIFT_MAX_AIRBORNE_USES` gates every dash; Turbine: `limited and airUses >=
+            -- UPSHIFT_MAX_AIRBORNE_USES` blocks Upshift. Both counters reset on landing, both caps
+            -- are plain Config.define tables. Live getgc 2026-12-07: ONE numeric entry each (2).
+            -- hi must clear the 1000 we write, or slotHolds/keep() drop the slot after Apply.
+            AIRSHIFT_MAX_AIRBORNE_USES          = { lo = 0, hi = 100000, fb = 2   },
+            UPSHIFT_MAX_AIRBORNE_USES           = { lo = 0, hi = 100000, fb = 2   },
             NON_SUCCESSFUL_PARRY_WINDOW_SECONDS = { lo = 0, hi = 60,     fb = 5   },
             -- Gun spread + recoil (v8.0). Since the CharacterFirearmHandler rewrite every shot does
             --   offset = random(+-inaccuracy) * (1 - FirearmAccuracyMultiplier)
@@ -13085,18 +13092,26 @@ end)()
         -- ---------- Dash (Canisters + Client Burst Dash) — ONE button sets all four ----------
         -- Fixed targets (not sliders): Fallback Min Speed 150->220, Base Gas 50->0,
         -- Burst Dash gas 100->0, Burst Force 280->350, Burst velocity gain 25->75.
+        -- Mid-air caps 2->1000 (v9.82): dashes are back to the pre-12-05 rule, i.e. 2 quick dashes
+        -- then DASH_COOLDOWN_SECONDS (3 s), repeatable without landing. Same for Upshift.
         -- "Restore Default" puts your captured
         -- originals back. GAS_COST is the CLIENT Burst Dash only (its accept-range excludes 240).
         local secDash = PRE.mv.Dash
         secDash:Label(function() return "Speed 220 | Gas 0/0 | Force 350 | Burst +75" end)
+        secDash:Label(function() return "No mid-air limit on dashes and upshifts" end)
         PRE.row(secDash, { id = "Dash", applyName = "Apply Dash", restoreName = "Restore Default",
             apply = action("Dash", "Dash", function()
-                return applyKeys(
-                    { "DASH_FALLBACK_MIN_SPEED", "DASH_BASE_GAS_COST", "GAS_COST", "BURST_FORCE", "VELOCITY_GAIN_ADDITION" },
-                    { 220, 0, 0, 350, 75 })
+                local ok, msg = applyKeys(
+                    { "DASH_FALLBACK_MIN_SPEED", "DASH_BASE_GAS_COST", "GAS_COST", "BURST_FORCE", "VELOCITY_GAIN_ADDITION",
+                      "AIRSHIFT_MAX_AIRBORNE_USES" },
+                    { 220, 0, 0, 350, 75, 1000 })
+                -- Upshift lives in Turbine, a different module: a miss there must not fail the card
+                if ok and not apply("UPSHIFT_MAX_AIRBORNE_USES", 1000) then msg = "Applied (Upshift limit not found)" end
+                return ok, msg
             end),
             restore = function()
-                resetMany("Dash", { "DASH_FALLBACK_MIN_SPEED", "DASH_BASE_GAS_COST", "GAS_COST", "BURST_FORCE", "VELOCITY_GAIN_ADDITION" }, "Dash")
+                resetMany("Dash", { "DASH_FALLBACK_MIN_SPEED", "DASH_BASE_GAS_COST", "GAS_COST", "BURST_FORCE", "VELOCITY_GAIN_ADDITION",
+                    "AIRSHIFT_MAX_AIRBORNE_USES", "UPSHIFT_MAX_AIRBORNE_USES" }, "Dash")
             end,
         })
 
