@@ -35,7 +35,7 @@ local GUI = {}
 -- content header, so there is exactly one place to edit. Format vMAJOR.MINOR; minor for normal
 -- changes, major for a rework.
 -- ============================================================
-GUI.Version = "v9.83"
+GUI.Version = "v9.84"
 GUI.Elements = {}
 GUI.ContentElements = {}
 GUI.SubTabElements = {}
@@ -8849,14 +8849,22 @@ local function drawLoadBanner()
     pcall(function() vw = Workspace.CurrentCamera.ViewportSize.X end)
     R.fade = 1; R.yoff = 0; R.clipTop = nil; R.clipBot = nil
     local Z = 5000000
-    local w, h = 236, 40
+    -- Dot + text are centred as ONE group. GUI.TextW runs ~20% wide on Matcha's bold font
+    -- (measured: "Loading values..." at 15 px draws 98 px wide, TextW says 122).
+    local size, dot, gap = 15, 8, 10
+    local textW = GUI.TextW(msg, size) * 0.8
+    local content = dot + gap + textW
+    local w, h = floor(content + 64), 40
     local x, y = floor((vw - w) / 2), 22
+    local cy = y + (h - 3) / 2              -- middle of the box above the 3 px accent strip
+    local gx = x + (w - content) / 2        -- where the group starts
     shadow(x, y, w, h, Z)
     rect(x, y, w, h, T.panel, Z + 2, 0.97, 8)
     rect(x, y, w, h, T.soft, Z + 3, 0.9, 8, false, 1)
     rect(x + 14, y + h - 3, w - 28, 2, T.red, Z + 4, 0.9, 1)
-    circ(x + 24, y + h / 2 - 1, 4, T.red, Z + 4, 1)
-    txt(msg, x + w / 2 + 8, y + h / 2 - 9, 15, T.text, Z + 4, true, Drawing.Fonts.SystemBold)
+    circ(gx + dot / 2, cy, dot / 2, T.red, Z + 4, 1)
+    -- Matcha puts a text's Position at the middle of its capitals (measured), not at its top.
+    txt(msg, gx + dot + gap + textW / 2, cy, size, T.text, Z + 4, true, Drawing.Fonts.SystemBold)
 end
 
 -- Version badge, drawn by US rather than by the UI library.
