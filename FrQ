@@ -35,7 +35,7 @@ local GUI = {}
 -- content header, so there is exactly one place to edit. Format vMAJOR.MINOR; minor for normal
 -- changes, major for a rework.
 -- ============================================================
-GUI.Version = "v9.82"
+GUI.Version = "v9.83"
 GUI.Elements = {}
 GUI.ContentElements = {}
 GUI.SubTabElements = {}
@@ -8838,6 +8838,27 @@ local function drawCharLock()
     if clicks[#clicks] then clicks[#clicks].top = true end
 end
 
+-- "Loading values..." banner, top centre, while GUI.LoadBanner is set. Load Values closes the menu
+-- and waits a beat before its memory scan, so this is the last frame drawn before the freeze and it
+-- stays on screen through it. No entrance animation: it must be fully drawn by the time the game
+-- stops redrawing.
+local function drawLoadBanner()
+    local msg = GUI.LoadBanner
+    if type(msg) ~= "string" or msg == "" then return end
+    local vw = 1280
+    pcall(function() vw = Workspace.CurrentCamera.ViewportSize.X end)
+    R.fade = 1; R.yoff = 0; R.clipTop = nil; R.clipBot = nil
+    local Z = 5000000
+    local w, h = 236, 40
+    local x, y = floor((vw - w) / 2), 22
+    shadow(x, y, w, h, Z)
+    rect(x, y, w, h, T.panel, Z + 2, 0.97, 8)
+    rect(x, y, w, h, T.soft, Z + 3, 0.9, 8, false, 1)
+    rect(x + 14, y + h - 3, w - 28, 2, T.red, Z + 4, 0.9, 1)
+    circ(x + 24, y + h / 2 - 1, 4, T.red, Z + 4, 1)
+    txt(msg, x + w / 2 + 8, y + h / 2 - 9, 15, T.text, Z + 4, true, Drawing.Fonts.SystemBold)
+end
+
 -- Version badge, drawn by US rather than by the UI library.
 --
 -- The library was patched to render a `badge` option and it never once appeared, for two
@@ -8963,6 +8984,7 @@ task.spawn(function()
         -- and _G.RQBlockInput must not freeze at whatever it was last frame.
         local okL,errL=pcall(drawCharLock)
         if not okL then _G.RQBlockInput=nil; warn("[Requiem UI] "..tostring(errL)) end
+        pcall(drawLoadBanner)
         endFrame()
         if not ok then warn("[Requiem UI] "..tostring(err)) end
 
@@ -12867,8 +12889,17 @@ end)()
                 saveState()
                 saveCache()
             else
-                notif("Values", "Scanning memory... (~15s freeze)", 2)
+                -- The scan freezes the game ~15 s, and the menu used to hang there, frozen with it.
+                -- Close it first and put a banner at the top instead: wait out the close fade
+                -- (~0.4 s) so the frame that sits on screen during the freeze is the banner alone.
+                local lib, wasOpen = GUI._lib, false
+                pcall(function() wasOpen = lib:IsOpen() == true end)
+                if wasOpen then pcall(function() lib:SetOpen(false) end) end
+                GUI.LoadBanner = "Loading values..."
+                task.wait(wasOpen and 0.5 or 0.2)
                 pcall(warm)
+                GUI.LoadBanner = nil
+                if wasOpen then pcall(function() lib:SetOpen(true) end) end
             end
             charLoading = false
             -- The lock overlay only clears this on its next frame, and every control callback is
